@@ -522,7 +522,7 @@ bool writeZerosAndVerify(const Device& d) {
     banner();
 
     std::cout << "\033[1;33m"
-              << "[1/2] OVERWRITING DISK WITH ZEROS"
+              << "[1/2] OVERWRITING DISK"
               << "\033[0m\n\n";
 
     uint64_t offset = 0;
@@ -575,7 +575,7 @@ bool writeZerosAndVerify(const Device& d) {
     banner();
 
     std::cout << "\033[1;33m"
-              << "[2/2] VERIFYING ZERO DATA"
+              << "[2/2] VERIFYING"
               << "\033[0m\n\n";
 
     offset = 0;
