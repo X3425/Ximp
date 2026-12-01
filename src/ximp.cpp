@@ -1,4 +1,3 @@
-
 #include <iostream>
 #include <fstream>
 #include <sstream>
@@ -15,7 +14,6 @@
 #include <climits>
 #include <stdexcept>
 #include <limits>
-
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
