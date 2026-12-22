@@ -4,30 +4,50 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <deque>
+#include <memory>
 #include <algorithm>
 #include <filesystem>
+#include <chrono>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <cerrno>
 #include <climits>
+#include <csignal>
 #include <stdexcept>
 #include <limits>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
+#include <termios.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/sysmacros.h>
+#include <sys/random.h>
 #include <linux/fs.h>
 
 namespace fs = std::filesystem;
 
-constexpr size_t CHUNK = 4 * 1024 * 1024;
+constexpr size_t MAX_CHUNK  = 128ULL * 1024 * 1024;
+constexpr size_t MIN_CHUNK  = 4ULL * 1024 * 1024;
+constexpr size_t FIRST_STEP = 8ULL * 1024 * 1024;
+
+enum class Method { Zero = 0, One = 1, Random = 2 };
+
+const char* methodName(Method m) {
+    switch (m) {
+        case Method::Zero:   return "Zero Fill";
+        case Method::One:    return "One Fill";
+        case Method::Random: return "Random Data Fill";
+    }
+    return "Zero Fill";
+}
 
 struct Device {
     std::string path, name, model, serial;
-    std::string sysPath, transport;
+    std::string sysPath, type;
     uint64_t size = 0;
     int sector = 512;
     int partitions = 0;
@@ -39,6 +59,14 @@ struct Mount {
     dev_t id;
     std::string point;
 };
+
+volatile std::sig_atomic_t g_sig = 0;
+
+void onSignal(int) { g_sig = 1; }
+
+/* ------------------------------------------------------------------ */
+/*                              HELPERS                               */
+/* ------------------------------------------------------------------ */
 
 std::string readFile(const std::string& path) {
     std::ifstream f(path);
@@ -54,28 +82,12 @@ std::string trim(std::string s) {
     return s.substr(a, b - a + 1);
 }
 
-void clearScreen() {
-    std::cout << "\033[2J\033[H" << std::flush;
-}
-
-void banner() {
-    std::cout << "\033[1;36m";
-    std::cout <<
-R"(██╗  ██╗██╗███╗   ███╗██████╗
-╚██╗██╔╝██║████╗ ████║██╔══██╗
- ╚███╔╝ ██║██╔████╔██║██████╔╝
- ██╔██╗ ██║██║╚██╔╝██║██╔═══╝
-██╔╝ ██╗██║██║ ╚═╝ ██║██║
-╚═╝  ╚═╝╚═╝╚═╝     ╚═╝╚═╝)";
-    std::cout << "\033[0m\n\n";
-}
-
 std::string humanSize(uint64_t bytes) {
-    const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    const char* units[] = {"B", "KB", "MB", "GB", "TB", "PB"};
     double value = static_cast<double>(bytes);
     int unit = 0;
 
-    while (value >= 1000.0 && unit < 4) {
+    while (value >= 1000.0 && unit < 5) {
         value /= 1000.0;
         ++unit;
     }
@@ -83,6 +95,17 @@ std::string humanSize(uint64_t bytes) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.2f %s", value, units[unit]);
     return buf;
+}
+
+std::string fmtTime(long long s) {
+    if (s < 0) return "--:--";
+    char b[48];
+    if (s >= 3600)
+        std::snprintf(b, sizeof(b), "%lld:%02lld:%02lld",
+                      s / 3600, (s % 3600) / 60, s % 60);
+    else
+        std::snprintf(b, sizeof(b), "%02lld:%02lld", s / 60, s % 60);
+    return b;
 }
 
 bool readDevNumber(const std::string& path, dev_t& id) {
@@ -96,83 +119,84 @@ bool readDevNumber(const std::string& path, dev_t& id) {
     return true;
 }
 
-bool hasAtaTransport(const std::string& path) {
-    size_t pos = 0;
+/* ------------------------------------------------------------------ */
+/*                       DEVICE DETECTION / INFO                      */
+/* ------------------------------------------------------------------ */
 
-    while ((pos = path.find("/ata", pos)) != std::string::npos) {
-        const size_t next = pos + 4;
+std::string detectType(const Device& d) {
+    const std::string& sp = d.sysPath;
 
-        if (next < path.size() &&
-            path[next] >= '0' && path[next] <= '9' &&
-            path.find('/', next) != std::string::npos)
-            return true;
+    const bool isVirtual = sp.find("/virtual/") != std::string::npos;
+    const bool isUsb     = sp.find("/usb") != std::string::npos;
+    const bool isNvme    = d.name.rfind("nvme", 0) == 0 ||
+                           sp.find("/nvme/") != std::string::npos;
 
-        pos += 4;
+    const std::string rot = trim(readFile(sp + "/queue/rotational"));
+    const std::string rem = trim(readFile(sp + "/removable"));
+
+    std::vector<std::string> tags;
+
+    if (isVirtual) {
+        tags.push_back("Virtual");
+    } else {
+        if (isUsb)  tags.push_back("USB");
+        if (isNvme) tags.push_back("NVMe");
+        if (rot == "1")      tags.push_back("HDD");
+        else if (rot == "0") tags.push_back("SSD/Flash");
+        if (rem == "1")      tags.push_back("Removable");
     }
 
-    return false;
-}
+    if (tags.empty()) return "Unknown";
 
-bool hasSasTransport(const std::string& path) {
-    return path.find("/end_device-") != std::string::npos &&
-           path.find("/port-") != std::string::npos;
-}
-
-bool isSupportedHDD(const std::string& name, std::string& transport) {
-    const std::string sys = "/sys/block/" + name;
-
-    if (!fs::exists(sys + "/device")) return false;
-    if (fs::exists("/sys/class/block/" + name + "/partition")) return false;
-    if (trim(readFile(sys + "/queue/rotational")) != "1") return false;
-    if (trim(readFile(sys + "/removable")) != "0") return false;
-
-    std::error_code ec;
-    const fs::path resolved = fs::canonical(sys + "/device", ec);
-    if (ec) return false;
-
-    const std::string devicePath = resolved.string();
-
-    if (devicePath.find("/usb") != std::string::npos) return false;
-    if (devicePath.find("/virtual/") != std::string::npos) return false;
-
-    if (hasAtaTransport(devicePath)) {
-        transport = "SATA / ATA HDD";
-        return true;
+    std::string out;
+    for (size_t i = 0; i < tags.size(); ++i) {
+        if (i) out += ", ";
+        out += tags[i];
     }
-
-    if (hasSasTransport(devicePath)) {
-        transport = "SAS HDD";
-        return true;
-    }
-
-    return false;
+    return out;
 }
 
-bool getDevice(const std::string& input, Device& d) {
+bool getDevice(const std::string& input, Device& d, std::string* err = nullptr) {
+    auto bad = [&](const std::string& m) {
+        if (err) *err = m;
+        return false;
+    };
+
     char resolved[PATH_MAX];
 
-    if (!realpath(input.c_str(), resolved)) return false;
+    if (!realpath(input.c_str(), resolved))
+        return bad(std::strerror(errno));
 
+    d = Device{};
     d.path = resolved;
 
     struct stat st {};
-    if (stat(d.path.c_str(), &st) != 0 || !S_ISBLK(st.st_mode))
-        return false;
+
+    if (stat(d.path.c_str(), &st) != 0)
+        return bad(std::strerror(errno));
+
+    if (!S_ISBLK(st.st_mode))
+        return bad("not a block device");
 
     d.id = st.st_rdev;
     d.name = fs::path(d.path).filename().string();
 
-    if (!isSupportedHDD(d.name, d.transport)) return false;
-
-    const std::string sys = "/sys/block/" + d.name;
-
     std::error_code ec;
-    d.sysPath = fs::canonical(sys, ec).string();
 
-    if (ec || d.sysPath.empty()) return false;
+    d.sysPath = fs::canonical(
+        "/sys/dev/block/" + std::to_string(major(d.id)) + ":" +
+        std::to_string(minor(d.id)), ec).string();
+
+    if (ec || d.sysPath.empty())
+        return bad("device not found in sysfs");
+
+    if (fs::exists(d.sysPath + "/partition", ec))
+        return bad("this is a partition, give the whole device");
 
     const int fd = open(d.path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return false;
+
+    if (fd < 0)
+        return bad(std::strerror(errno));
 
     unsigned long long bytes = 0;
     int sector = 0;
@@ -183,40 +207,51 @@ bool getDevice(const std::string& input, Device& d) {
 
     close(fd);
 
-    if (!ok) return false;
+    if (!ok) return bad("cannot read device size (no media?)");
 
     d.size = static_cast<uint64_t>(bytes);
     d.sector = sector;
 
-    if (d.size == 0 ||
-        d.size > static_cast<uint64_t>(std::numeric_limits<off_t>::max()))
-        return false;
+    if (d.size == 0)
+        return bad("device size is 0");
+
+    if (d.size > static_cast<uint64_t>(std::numeric_limits<off_t>::max()))
+        return bad("device too large");
 
     if (sector < 512 || (sector & (sector - 1)) != 0 ||
         d.size % static_cast<uint64_t>(sector) != 0)
-        return false;
+        return bad("unsupported sector geometry");
 
-    d.model = trim(readFile(sys + "/device/model"));
-    d.serial = trim(readFile(sys + "/device/serial"));
+    d.model = trim(readFile(d.sysPath + "/device/model"));
+    if (d.model.empty()) d.model = trim(readFile(d.sysPath + "/model"));
+    d.serial = trim(readFile(d.sysPath + "/device/serial"));
+    if (d.serial.empty()) d.serial = trim(readFile(d.sysPath + "/serial"));
 
-    if (d.model.empty()) d.model = "Unknown";
+    if (d.model.empty())  d.model = "Unknown";
     if (d.serial.empty()) d.serial = "Unknown";
+
+    d.type = detectType(d);
 
     d.children.clear();
     d.partitions = 0;
 
-    for (const auto& entry : fs::directory_iterator(sys, ec)) {
-        if (ec) return false;
-        if (!fs::exists(entry.path() / "partition")) continue;
+    std::error_code ec2;
+
+    for (const auto& entry : fs::directory_iterator(d.sysPath, ec2)) {
+        std::error_code ec3;
+
+        if (!fs::exists(entry.path() / "partition", ec3)) continue;
 
         dev_t child {};
 
         if (!readDevNumber(entry.path().string() + "/dev", child))
-            return false;
+            return bad("cannot read partition numbers");
 
         d.children.push_back(child);
         ++d.partitions;
     }
+
+    if (ec2) return bad("cannot scan device in sysfs");
 
     std::sort(d.children.begin(), d.children.end());
     return true;
@@ -230,9 +265,12 @@ bool sameDevice(const Device& a, const Device& b) {
            a.serial == b.serial &&
            a.model == b.model &&
            a.sector == b.sector &&
-           a.transport == b.transport &&
            a.children == b.children;
 }
+
+/* ------------------------------------------------------------------ */
+/*                          SAFETY CHECKS                             */
+/* ------------------------------------------------------------------ */
 
 bool backingContains(dev_t current, const Device& disk,
                      std::set<dev_t>& visited) {
@@ -318,21 +356,13 @@ std::vector<Mount> getMounts() {
     return result;
 }
 
-bool checkAllMounts(const Device& d) {
-    const auto mounts = getMounts();
+std::vector<std::string> mountedPoints(const Device& d) {
+    std::vector<std::string> points;
 
-    for (const auto& m : mounts)
-        if (belongsToDisk(m.id, d)) return true;
+    for (const auto& m : getMounts())
+        if (belongsToDisk(m.id, d)) points.push_back(m.point);
 
-    return false;
-}
-
-void showMounts(const Device& d) {
-    const auto mounts = getMounts();
-
-    for (const auto& m : mounts)
-        if (belongsToDisk(m.id, d))
-            std::cout << "    Mounted at: " << m.point << "\n";
+    return points;
 }
 
 bool hasHolders(const Device& d) {
@@ -394,8 +424,10 @@ std::string safetyStatus(const Device& d) {
         if (checkSwap(d))
             return "BLOCKED (ACTIVE SWAP / UNKNOWN SWAP)";
 
-        if (checkAllMounts(d))
-            return "BLOCKED (ACTIVE MOUNT)";
+        const auto points = mountedPoints(d);
+
+        if (!points.empty())
+            return "BLOCKED (ACTIVE MOUNT: " + points.front() + ")";
 
         return "AVAILABLE";
     }
@@ -404,103 +436,330 @@ std::string safetyStatus(const Device& d) {
     }
 }
 
-bool prepareDisk(const Device& d) {
-    std::cout << "\nChecking disk safety...\n";
+/* ------------------------------------------------------------------ */
+/*                          TERMINAL / INPUT                          */
+/* ------------------------------------------------------------------ */
 
-    if (hasHolders(d)) {
-        std::cerr << "ERROR: ACTIVE RAID / LVM / HOLDER\n";
-        return false;
+struct Terminal {
+    termios orig {};
+    bool saved = false;
+
+    void init() { saved = (tcgetattr(STDIN_FILENO, &orig) == 0); }
+
+    void raw() {
+        if (!saved) return;
+        termios t = orig;
+        t.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
+        t.c_cc[VMIN] = 1;
+        t.c_cc[VTIME] = 0;
+        tcsetattr(STDIN_FILENO, TCSANOW, &t);
+        std::cout << "\033[?25l" << std::flush;
     }
 
-    if (checkSwap(d)) {
-        std::cerr << "ERROR: SWAP OR UNKNOWN SWAP STATE\n";
-        return false;
+    void cooked() {
+        if (saved) tcsetattr(STDIN_FILENO, TCSANOW, &orig);
+        std::cout << "\033[?25h" << std::flush;
     }
 
-    if (checkAllMounts(d)) {
-        std::cerr << "ERROR: DISK HAS ACTIVE MOUNTS\n";
-        showMounts(d);
-        return false;
+    ~Terminal() {
+        cooked();
+        if (saved) tcflush(STDIN_FILENO, TCIFLUSH);
     }
+};
 
-    std::cout << "Mount check: OK\n";
-    std::cout << "Swap check: OK\n";
-    std::cout << "Holder check: OK\n";
+enum class Key { Left, Right, Up, Down, Enter, Esc, Quit, Other };
+
+bool inputReady(int ms) {
+    pollfd p {STDIN_FILENO, POLLIN, 0};
+    return poll(&p, 1, ms) > 0;
+}
+
+Key readKey() {
+    for (;;) {
+        if (g_sig) return Key::Quit;
+
+        unsigned char c = 0;
+        const ssize_t n = read(STDIN_FILENO, &c, 1);
+
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return Key::Quit;
+        }
+
+        if (n == 0) return Key::Quit;
+
+        if (c == '\n' || c == '\r') return Key::Enter;
+        if (c == '\t') return Key::Right;
+        if (c != 0x1B) return Key::Other;
+
+        if (!inputReady(50)) return Key::Esc;
+
+        unsigned char s = 0;
+
+        if (read(STDIN_FILENO, &s, 1) != 1) return Key::Esc;
+        if (s != '[' && s != 'O') return Key::Other;
+
+        Key result = Key::Other;
+
+        while (inputReady(50)) {
+            unsigned char f = 0;
+
+            if (read(STDIN_FILENO, &f, 1) != 1) break;
+
+            if (f >= 0x40 && f <= 0x7E) {
+                switch (f) {
+                    case 'A': result = Key::Up;    break;
+                    case 'B': result = Key::Down;  break;
+                    case 'C': result = Key::Right; break;
+                    case 'D': result = Key::Left;  break;
+                    default: break;
+                }
+                break;
+            }
+        }
+
+        return result;
+    }
+}
+
+void termSize(int& rows, int& cols) {
+    winsize ws {};
+
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
+        ws.ws_row > 0 && ws.ws_col > 0) {
+        rows = ws.ws_row;
+        cols = ws.ws_col;
+    } else {
+        rows = 24;
+        cols = 80;
+    }
+}
+
+void clearScreen() {
+    std::cout << "\033[2J\033[H" << std::flush;
+}
+
+std::string bannerStr() {
+    return std::string("\033[1;36m") +
+R"(██╗  ██╗██╗███╗   ███╗██████╗
+╚██╗██╔╝██║████╗ ████║██╔══██╗
+ ╚███╔╝ ██║██╔████╔██║██████╔╝
+ ██╔██╗ ██║██║╚██╔╝██║██╔═══╝
+██╔╝ ██╗██║██║ ╚═╝ ██║██║
+╚═╝  ╚═╝╚═╝╚═╝     ╚═╝╚═╝)" + "\033[0m\n\n";
+}
+
+std::string field(const std::string& label, const std::string& value) {
+    std::string l = label;
+    while (l.size() < 16) l += ' ';
+    return "  " + l + ": " + value + "\n";
+}
+
+std::string button(const char* text, bool focused) {
+    const std::string t = std::string("[ ") + text + " ]";
+    return focused ? "\033[7m" + t + "\033[0m" : t;
+}
+
+/* ------------------------------------------------------------------ */
+/*                              SCREENS                               */
+/* ------------------------------------------------------------------ */
+
+void drawMain(const Device& d, Method m, int focus,
+              const std::string& status, const std::string& note) {
+    int rows, cols;
+    termSize(rows, cols);
+
+    std::ostringstream o;
+
+    o << "\033[2J\033[H" << bannerStr();
+    o << field("Device", d.path)
+      << field("Device Model", d.model)
+      << field("Device Size", humanSize(d.size))
+      << field("Device Type", d.type)
+      << field("Method", methodName(m))
+      << "  " << (status == "AVAILABLE" ? "\033[1;32m" : "\033[1;31m")
+      << "Status          : " << status << "\033[0m\n";
+
+    if (!note.empty())
+        o << "\n  \033[1;31m" << note << "\033[0m\n";
+
+    const int width = 8 + 2 + 8 + 2 + 9;
+    const int col = std::max(1, (cols - width) / 2 + 1);
+
+    o << "\033[" << std::max(1, rows - 1) << ";" << col << "H"
+      << button("Method", focus == 0) << "  "
+      << button("Quit", focus == 1) << "  "
+      << button("Write", focus == 2);
+
+    o << "\033[" << rows << ";1H"
+      << "\033[2m Left/Right: move   Enter: select\033[0m";
+
+    std::cout << o.str() << std::flush;
+}
+
+void typeMenu(Method& method) {
+    int sel = static_cast<int>(method);
+
+    for (;;) {
+        std::ostringstream o;
+
+        o << "\033[2J\033[H" << bannerStr()
+          << "  Select overwrite method:\n\n";
+
+        for (int i = 0; i < 3; ++i) {
+            o << "   " << (i == sel ? "\033[7m> " : "  ")
+              << std::to_string(i + 1) << ". "
+              << methodName(static_cast<Method>(i))
+              << (i == sel ? "   \033[0m" : "") << "\n";
+        }
+
+        int rows, cols;
+        termSize(rows, cols);
+
+        o << "\033[" << rows << ";1H"
+          << "\033[2m Up/Down: move   Enter: select   Esc: back\033[0m";
+
+        std::cout << o.str() << std::flush;
+
+        switch (readKey()) {
+            case Key::Up:    sel = (sel + 2) % 3; break;
+            case Key::Down:  sel = (sel + 1) % 3; break;
+            case Key::Enter: method = static_cast<Method>(sel); return;
+            case Key::Esc:
+            case Key::Quit:  return;
+            default: break;
+        }
+    }
+}
+
+// true tylko, gdy uzytkownik wpisal dokladnie y / Y i Enter
+bool infoScreen(const Device& d, Method m, Terminal& term) {
+    std::ostringstream o;
+
+    o << "\033[2J\033[H" << bannerStr() << "\n\n"
+      << field("Device", d.path)
+      << field("Device Model", d.model)
+      << field("Device Size", humanSize(d.size) + " (" +
+                              std::to_string(d.size) + " bytes)")
+      << field("Method", methodName(m))
+      << field("Operation", "Full Device Overwrite")
+      << "\n\033[1;31mThis operation is irreversible.\033[0m\n"
+      << "Do you want to continue? [y/N] ";
+
+    std::cout << o.str() << std::flush;
+
+    term.cooked();
+    tcflush(STDIN_FILENO, TCIFLUSH);
+
+    std::string answer;
+
+    if (!std::getline(std::cin, answer) || g_sig) return false;
+
+    return trim(answer) == "y" || trim(answer) == "Y";
+}
+
+/* ------------------------------------------------------------------ */
+/*                              WRITING                               */
+/* ------------------------------------------------------------------ */
+
+bool fillRandom(unsigned char* p, size_t n) {
+    size_t got = 0;
+
+    while (got < n) {
+        const ssize_t r = getrandom(
+            p + got, std::min<size_t>(n - got, 1u << 20), 0);
+
+        if (r < 0) {
+            if (errno == EINTR) {
+                if (g_sig) return false;
+                continue;
+            }
+            return false;
+        }
+
+        got += static_cast<size_t>(r);
+    }
 
     return true;
 }
 
-std::vector<Device> scanDevices() {
-    std::vector<Device> devices;
-    std::error_code ec;
+void drawProgress(const Device& d, Method m, uint64_t done,
+                  double speed, long long eta) {
+    const int pct = static_cast<int>(done * 100 / d.size);
+    const int W = 30;
+    const int fill = pct * W / 100;
 
-    for (const auto& entry : fs::directory_iterator("/sys/block", ec)) {
-        if (ec)
-            throw std::runtime_error("Cannot scan /sys/block");
+    const std::string bar =
+        std::string(static_cast<size_t>(fill), '#') +
+        std::string(static_cast<size_t>(W - fill), '-');
 
-        const std::string name = entry.path().filename().string();
+    std::ostringstream o;
 
-        Device d;
+    o << "\0338"
+      << "Method: " << methodName(m) << "\033[K\n"
+      << "Device: " << d.path << "\033[K\n"
+      << "Progress: [" << bar << "] " << pct << "%\033[K\n"
+      << "Written: " << humanSize(done) << " / " << humanSize(d.size)
+      << "\033[K\n"
+      << "Speed: "
+      << (speed > 0 ? humanSize(static_cast<uint64_t>(speed)) + "/s"
+                    : std::string("calculating..."))
+      << "\033[K\n"
+      << "ETA: " << fmtTime(eta) << "\033[K\n\n"
+      << "\033[2mCtrl+C: abort\033[0m\033[K\n";
 
-        if (getDevice("/dev/" + name, d))
-            devices.push_back(std::move(d));
-    }
-
-    std::sort(devices.begin(), devices.end(),
-              [](const Device& a, const Device& b) {
-                  return a.path < b.path;
-              });
-
-    return devices;
+    std::cout << o.str() << std::flush;
 }
 
-void showDeviceList(const std::vector<Device>& devices) {
-    clearScreen();
-    banner();
+size_t pickChunk(const Device& d) {
+    const size_t align = std::max<size_t>(static_cast<size_t>(d.sector), 4096);
 
-    std::cout << "AVAILABLE SATA / SAS HDDs\n\n";
+    size_t c = MAX_CHUNK;
 
-    if (devices.empty()) {
-        std::cout << "No supported SATA / SAS rotational HDDs found.\n";
-        return;
+    const long pages = sysconf(_SC_AVPHYS_PAGES);
+    const long psize = sysconf(_SC_PAGESIZE);
+
+    if (pages > 0 && psize > 0) {
+        const uint64_t avail = static_cast<uint64_t>(pages) *
+                               static_cast<uint64_t>(psize);
+        c = static_cast<size_t>(
+            std::min<uint64_t>(c, std::max<uint64_t>(MIN_CHUNK, avail / 8)));
     }
 
-    for (size_t i = 0; i < devices.size(); ++i) {
-        const Device& d = devices[i];
-        const std::string status = safetyStatus(d);
+    if (c > d.size) c = static_cast<size_t>(d.size);
 
-        std::cout << "[" << (i + 1) << "] " << d.path << "\n"
-                  << "    MODEL: " << d.model << "\n"
-                  << "    SIZE:  " << humanSize(d.size) << "\n"
-                  << "    PARTITIONS: " << d.partitions << "\n"
-                  << "    STATUS: " << status << "\n\n";
-    }
+    c -= c % align;
 
-    std::cout << "----------------------------------------\n";
-    std::cout << "Select disk [0/" << devices.size()
-              << "]: " << std::flush;
+    if (c == 0) c = static_cast<size_t>(d.sector);
+
+    return c;
 }
 
-bool writeZerosAndVerify(const Device& d) {
-    const int fd = open(d.path.c_str(), O_RDWR | O_EXCL | O_CLOEXEC);
+bool writeDevice(const Device& d, Method method, std::string& err) {
+    bool direct = true;
+
+    int fd = open(d.path.c_str(),
+                  O_RDWR | O_EXCL | O_CLOEXEC | O_DIRECT);
+
+    if (fd < 0 && errno == EINVAL) {
+        direct = false; // urzadzenie nie wspiera O_DIRECT
+        fd = open(d.path.c_str(), O_RDWR | O_EXCL | O_CLOEXEC);
+    }
 
     if (fd < 0) {
-        std::cerr << "EXCLUSIVE OPEN FAILED: "
-                  << std::strerror(errno) << "\n";
+        err = std::string("EXCLUSIVE OPEN FAILED: ") + std::strerror(errno);
         return false;
     }
 
     auto fail = [&](const std::string& message) {
-        std::cerr << "\n" << message << "\n";
+        err = message;
         close(fd);
         return false;
     };
 
     struct stat st {};
 
-    if (fstat(fd, &st) != 0 ||
-        !S_ISBLK(st.st_mode) ||
-        st.st_rdev != d.id)
+    if (fstat(fd, &st) != 0 || !S_ISBLK(st.st_mode) || st.st_rdev != d.id)
         return fail("DEVICE IDENTITY CHECK FAILED");
 
     Device current;
@@ -508,60 +767,136 @@ bool writeZerosAndVerify(const Device& d) {
     if (!getDevice(d.path, current) || !sameDevice(d, current))
         return fail("DEVICE IDENTITY CHANGED");
 
-    if (!prepareDisk(d))
-        return fail("DISK SAFETY CHECK FAILED");
+    const std::string status = safetyStatus(d);
+
+    if (status != "AVAILABLE")
+        return fail("DISK SAFETY CHECK FAILED: " + status);
 
     int readOnly = 0;
 
     if (ioctl(fd, BLKROGET, &readOnly) != 0 || readOnly)
         return fail("DISK IS READ-ONLY");
 
-    std::vector<unsigned char> buffer(CHUNK, 0);
+    const size_t align = std::max<size_t>(static_cast<size_t>(d.sector), 4096);
+    const size_t chunk = pickChunk(d);
+
+    void* raw = nullptr;
+
+    if (posix_memalign(&raw, align, chunk) != 0)
+        return fail("OUT OF MEMORY");
+
+    std::unique_ptr<unsigned char, decltype(&std::free)> buffer(
+        static_cast<unsigned char*>(raw), &std::free);
+
+    std::memset(buffer.get(), method == Method::One ? 0xFF : 0x00, chunk);
 
     clearScreen();
-    banner();
+    std::cout << bannerStr() << "\0337" << std::flush;
 
-    std::cout << "\033[1;33m"
-              << "[1/2] OVERWRITING DISK"
-              << "\033[0m\n\n";
+    using Clock = std::chrono::steady_clock;
 
+    struct Sample { Clock::time_point t; uint64_t bytes; };
+
+    std::deque<Sample> samples;
+    const auto start = Clock::now();
+    samples.push_back({start, 0});
+
+    auto lastDraw = start;
     uint64_t offset = 0;
 
+    size_t step = std::min<size_t>(FIRST_STEP, chunk);
+
+    drawProgress(d, method, 0, 0.0, -1);
+
     while (offset < d.size) {
+        if (g_sig)
+            return fail("INTERRUPTED BY USER AT BYTE " +
+                        std::to_string(offset));
+
         const size_t amount = static_cast<size_t>(
-            std::min<uint64_t>(CHUNK, d.size - offset));
+            std::min<uint64_t>(step, d.size - offset));
 
         if (amount % static_cast<size_t>(d.sector) != 0)
             return fail("SECTOR ALIGNMENT ERROR");
+
+        if (method == Method::Random && !fillRandom(buffer.get(), amount))
+            return fail("RANDOM DATA GENERATION FAILED");
+
+        const auto stepStart = Clock::now();
 
         size_t done = 0;
 
         while (done < amount) {
             const ssize_t n = pwrite(
                 fd,
-                buffer.data() + done,
+                buffer.get() + done,
                 amount - done,
                 static_cast<off_t>(offset + done)
             );
 
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EINTR) {
+                if (g_sig)
+                    return fail("INTERRUPTED BY USER AT BYTE " +
+                                std::to_string(offset + done));
+                continue;
+            }
 
             if (n < 0)
-                return fail(
-                    std::string("WRITE ERROR: ") + std::strerror(errno)
-                );
+                return fail(std::string("WRITE ERROR AT BYTE ") +
+                            std::to_string(offset + done) + ": " +
+                            std::strerror(errno));
 
             if (n == 0)
-                return fail("SHORT WRITE");
+                return fail("SHORT WRITE AT BYTE " +
+                            std::to_string(offset + done));
 
             done += static_cast<size_t>(n);
         }
 
+        // Bez O_DIRECT dane musza dotrzec na urzadzenie, zanim je policzymy.
+        if (!direct && fdatasync(fd) != 0)
+            return fail(std::string("SYNC ERROR NEAR BYTE ") +
+                        std::to_string(offset + amount) + ": " +
+                        std::strerror(errno));
+
         offset += amount;
 
-        std::cout << "\rWriting: "
-                  << (offset * 100 / d.size)
-                  << "%" << std::flush;
+        const auto now = Clock::now();
+        const auto took = now - stepStart;
+
+        // Adaptacja kroku: duze bloki na szybkich urzadzeniach,
+        // male na wolnych, zeby pasek postepu byl plynny.
+        if (took < std::chrono::milliseconds(250) && step < chunk) {
+            step = std::min(step * 2, chunk);
+        } else if (took > std::chrono::seconds(1) && step > FIRST_STEP) {
+            step = std::max(FIRST_STEP, step / 2);
+            step -= step % align;
+            if (step == 0) step = align;
+        }
+
+        if (offset == d.size ||
+            now - lastDraw >= std::chrono::milliseconds(200)) {
+            samples.push_back({now, offset});
+
+            while (samples.size() > 2 &&
+                   now - samples[1].t >= std::chrono::seconds(3))
+                samples.pop_front();
+
+            const double dt = std::chrono::duration<double>(
+                now - samples.front().t).count();
+
+            const double speed = dt > 0
+                ? static_cast<double>(offset - samples.front().bytes) / dt
+                : 0.0;
+
+            const long long eta = speed > 0
+                ? static_cast<long long>(
+                      static_cast<double>(d.size - offset) / speed + 0.5)
+                : -1;
+
+            drawProgress(d, method, offset, speed, eta);
+            lastDraw = now;
+        }
     }
 
     if (fsync(fd) != 0)
@@ -570,197 +905,123 @@ bool writeZerosAndVerify(const Device& d) {
     if (ioctl(fd, BLKFLSBUF) != 0)
         return fail("CACHE FLUSH FAILED");
 
-    
-    clearScreen();
-    banner();
-
-    std::cout << "\033[1;33m"
-              << "[2/2] VERIFYING"
-              << "\033[0m\n\n";
-
-    offset = 0;
-
-    while (offset < d.size) {
-        const size_t amount = static_cast<size_t>(
-            std::min<uint64_t>(CHUNK, d.size - offset));
-
-        size_t received = 0;
-
-        while (received < amount) {
-            const ssize_t n = pread(
-                fd,
-                buffer.data() + received,
-                amount - received,
-                static_cast<off_t>(offset + received)
-            );
-
-            if (n < 0 && errno == EINTR) continue;
-
-            if (n < 0)
-                return fail(
-                    std::string("READ ERROR: ") + std::strerror(errno)
-                );
-
-            if (n == 0)
-                return fail("SHORT READ");
-
-            received += static_cast<size_t>(n);
-        }
-
-        for (size_t i = 0; i < amount; ++i) {
-            if (buffer[i] != 0) {
-                std::cerr << "\nVERIFY FAILED AT BYTE "
-                          << offset + i << "\n";
-                close(fd);
-                return false;
-            }
-        }
-
-        offset += amount;
-
-        std::cout << "\rVerifying: "
-                  << (offset * 100 / d.size)
-                  << "%" << std::flush;
-    }
-
-    if (fsync(fd) != 0)
-        return fail("FINAL FSYNC FAILED");
-
-    if (ioctl(fd, BLKFLSBUF) != 0)
-        return fail("FINAL CACHE FLUSH FAILED");
-
     close(fd);
     return true;
 }
 
-int main() {
-    if (geteuid() != 0) {
-        std::cerr << "Run as root: sudo ./ximp\n";
+/* ------------------------------------------------------------------ */
+/*                                MAIN                                */
+/* ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
+/*                                MAIN                                */
+/* ------------------------------------------------------------------ */
+
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        std::cerr << "ximp: bad usage\n"
+                  << "Try 'ximp /dev/sdX'.\n";
         return 1;
     }
 
+    if (geteuid() != 0) {
+        std::cerr << "Run as root: sudo ./ximp " << argv[1] << "\n";
+        return 1;
+    }
+
+    Device disk;
+    std::string err;
+
+    if (!getDevice(argv[1], disk, &err)) {
+        std::cerr << "ximp: " << argv[1] << ": " << err << "\n";
+        return 1;
+    }
+
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) {
+        std::cerr << "ximp: an interactive terminal is required\n";
+        return 1;
+    }
+
+    struct sigaction sa {};
+    sa.sa_handler = onSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // bez SA_RESTART, zeby read() byl przerywany
+    sigaction(SIGINT,  &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP,  &sa, nullptr);
+
+    Terminal term;
+    term.init();
+
     try {
-        std::vector<Device> devices = scanDevices();
+        Method method = Method::Zero; // domyslnie Zero Fill
+        int focus = 0;
+        std::string note;
 
-        showDeviceList(devices);
+        term.raw();
 
-        if (devices.empty()) {
-            std::cout << "\nPress Enter to exit...";
-            std::cin.get();
-            return 0;
+        for (;;) {
+            const std::string status = safetyStatus(disk);
+
+            drawMain(disk, method, focus, status, note);
+
+            const Key k = readKey();
+
+            if (k == Key::Quit) {
+                clearScreen();
+                return 0;
+            }
+
+            if (k == Key::Left)  { focus = (focus + 2) % 3; note.clear(); continue; }
+            if (k == Key::Right) { focus = (focus + 1) % 3; note.clear(); continue; }
+            if (k != Key::Enter) continue;
+
+            note.clear();
+
+            if (focus == 0) {
+                typeMenu(method);
+                continue;
+            }
+
+            if (focus == 1) {
+                clearScreen();
+                return 0;
+            }
+
+            // Write -> ekran Info (nic jeszcze nie jest zapisywane)
+            if (status != "AVAILABLE") {
+                note = "Cannot write: " + status;
+                continue;
+            }
+
+            Device current;
+
+            if (!getDevice(disk.path, current) || !sameDevice(disk, current)) {
+                note = "DEVICE IDENTITY CHANGED";
+                continue;
+            }
+
+            if (!infoScreen(disk, method, term)) {
+                return 0;
+            }
+
+            break; // potwierdzone jawnie przez y / Y
         }
 
-        size_t selection = 0;
+        term.raw();
 
-        if (!(std::cin >> selection)) {
-            std::cerr << "\nInvalid selection.\n";
+        std::string werr;
+
+        if (!writeDevice(disk, method, werr)) {
+            std::cerr << "\nximp: " << werr
+                      << " (device may be partially overwritten)\n";
             return 1;
         }
 
-        
-        if (selection == 0)
-            return 0;
-
-        if (selection > devices.size()) {
-            std::cerr << "\nInvalid disk number.\n";
-            return 1;
-        }
-
-        
-        std::cin.ignore(
-            std::numeric_limits<std::streamsize>::max(), '\n'
-        );
-
-        const Device disk = devices[selection - 1];
-
-        const std::string status = safetyStatus(disk);
-
-        if (status != "AVAILABLE") {
-            std::cerr << "\nERROR: SELECTED DISK IS BLOCKED: "
-                      << status << "\n";
-            return 1;
-        }
-
-        
-        clearScreen();
-        banner();
-
-        std::cout << "SELECTED DEVICE\n\n"
-                  << "  DEVICE      : " << disk.path << "\n"
-                  << "  MODEL       : " << disk.model << "\n"
-                  << "  SERIAL      : " << disk.serial << "\n"
-                  << "  CAPACITY    : " << humanSize(disk.size) << "\n"
-                  << "  TRANSPORT   : " << disk.transport << "\n"
-                  << "  SECTOR      : " << disk.sector << " bytes\n"
-                  << "  PARTITIONS  : " << disk.partitions << "\n\n"
-                  << "----------------------------------------\n\n"
-                  << "\033[1;31m"
-                  << "WARNING: ALL DATA ON THIS DISK WILL BE LOST!"
-                  << "\033[0m\n"
-                  << "Do you want to continue? [y/N]: "
-                  << std::flush;
-
-        std::string answer;
-        std::getline(std::cin, answer);
-
-        if (answer != "y" && answer != "Y") {
-            clearScreen();
-            banner();
-            std::cout << "Cancelled.\n";
-            return 0;
-        }
-
-        Device current;
-
-        if (!getDevice(disk.path, current) ||
-            !sameDevice(disk, current)) {
-            clearScreen();
-            banner();
-            std::cerr << "ERROR: DEVICE IDENTITY CHANGED.\n";
-            return 1;
-        }
-
-        if (safetyStatus(disk) != "AVAILABLE" ||
-            !prepareDisk(disk)) {
-            clearScreen();
-            banner();
-            std::cerr << "\nPreparation failed. No wipe performed.\n";
-            return 1;
-        }
-
-        if (!getDevice(disk.path, current) ||
-            !sameDevice(disk, current)) {
-            clearScreen();
-            banner();
-            std::cerr << "ERROR: DEVICE CHANGED.\n";
-            return 1;
-        }
-
-        if (!writeZerosAndVerify(disk)) {
-            clearScreen();
-            banner();
-            std::cerr << "\n\033[1;31m"
-                      << "XIMP WIPE FAILED - VERIFY NOT PASSED"
-                      << "\033[0m\n";
-            return 1;
-        }
-
-        
-        clearScreen();
-        banner();
-
-        std::cout << "\033[1;32m"
-                  << "----------------------------------------\n"
-                  << "          XIMP CLEAN COMPLETED\n"
-                  << "----------------------------------------\n"
-                  << "\033[0m";
-
+        std::cout << "\n";
         return 0;
     }
     catch (const std::exception& e) {
-        clearScreen();
-        banner();
-        std::cerr << "\nXIMP ERROR: " << e.what() << "\n";
+        std::cerr << "\nximp: " << e.what() << "\n";
         return 1;
     }
 }
