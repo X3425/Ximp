@@ -64,9 +64,6 @@ volatile std::sig_atomic_t g_sig = 0;
 
 void onSignal(int) { g_sig = 1; }
 
-/* ------------------------------------------------------------------ */
-/*                              HELPERS                               */
-/* ------------------------------------------------------------------ */
 
 std::string readFile(const std::string& path) {
     std::ifstream f(path);
@@ -119,9 +116,6 @@ bool readDevNumber(const std::string& path, dev_t& id) {
     return true;
 }
 
-/* ------------------------------------------------------------------ */
-/*                       DEVICE DETECTION / INFO                      */
-/* ------------------------------------------------------------------ */
 
 std::string detectType(const Device& d) {
     const std::string& sp = d.sysPath;
@@ -268,9 +262,6 @@ bool sameDevice(const Device& a, const Device& b) {
            a.children == b.children;
 }
 
-/* ------------------------------------------------------------------ */
-/*                          SAFETY CHECKS                             */
-/* ------------------------------------------------------------------ */
 
 bool backingContains(dev_t current, const Device& disk,
                      std::set<dev_t>& visited) {
@@ -436,9 +427,6 @@ std::string safetyStatus(const Device& d) {
     }
 }
 
-/* ------------------------------------------------------------------ */
-/*                          TERMINAL / INPUT                          */
-/* ------------------------------------------------------------------ */
 
 struct Terminal {
     termios orig {};
@@ -560,9 +548,6 @@ std::string button(const char* text, bool focused) {
     return focused ? "\033[7m" + t + "\033[0m" : t;
 }
 
-/* ------------------------------------------------------------------ */
-/*                              SCREENS                               */
-/* ------------------------------------------------------------------ */
 
 void drawMain(const Device& d, Method m, int focus,
               const std::string& status, const std::string& note) {
@@ -632,7 +617,7 @@ void typeMenu(Method& method) {
     }
 }
 
-// true tylko, gdy uzytkownik wpisal dokladnie y / Y i Enter
+
 bool infoScreen(const Device& d, Method m, Terminal& term) {
     std::ostringstream o;
 
@@ -658,9 +643,6 @@ bool infoScreen(const Device& d, Method m, Terminal& term) {
     return trim(answer) == "y" || trim(answer) == "Y";
 }
 
-/* ------------------------------------------------------------------ */
-/*                              WRITING                               */
-/* ------------------------------------------------------------------ */
 
 bool fillRandom(unsigned char* p, size_t n) {
     size_t got = 0;
@@ -742,7 +724,7 @@ bool writeDevice(const Device& d, Method method, std::string& err) {
                   O_RDWR | O_EXCL | O_CLOEXEC | O_DIRECT);
 
     if (fd < 0 && errno == EINVAL) {
-        direct = false; // urzadzenie nie wspiera O_DIRECT
+        direct = false;
         fd = open(d.path.c_str(), O_RDWR | O_EXCL | O_CLOEXEC);
     }
 
@@ -853,7 +835,6 @@ bool writeDevice(const Device& d, Method method, std::string& err) {
             done += static_cast<size_t>(n);
         }
 
-        // Bez O_DIRECT dane musza dotrzec na urzadzenie, zanim je policzymy.
         if (!direct && fdatasync(fd) != 0)
             return fail(std::string("SYNC ERROR NEAR BYTE ") +
                         std::to_string(offset + amount) + ": " +
@@ -864,8 +845,6 @@ bool writeDevice(const Device& d, Method method, std::string& err) {
         const auto now = Clock::now();
         const auto took = now - stepStart;
 
-        // Adaptacja kroku: duze bloki na szybkich urzadzeniach,
-        // male na wolnych, zeby pasek postepu byl plynny.
         if (took < std::chrono::milliseconds(250) && step < chunk) {
             step = std::min(step * 2, chunk);
         } else if (took > std::chrono::seconds(1) && step > FIRST_STEP) {
@@ -909,12 +888,6 @@ bool writeDevice(const Device& d, Method method, std::string& err) {
     return true;
 }
 
-/* ------------------------------------------------------------------ */
-/*                                MAIN                                */
-/* ------------------------------------------------------------------ */
-/* ------------------------------------------------------------------ */
-/*                                MAIN                                */
-/* ------------------------------------------------------------------ */
 
 int main(int argc, char** argv) {
     if (argc != 2) {
@@ -944,7 +917,7 @@ int main(int argc, char** argv) {
     struct sigaction sa {};
     sa.sa_handler = onSignal;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; // bez SA_RESTART, zeby read() byl przerywany
+    sa.sa_flags = 0;
     sigaction(SIGINT,  &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
     sigaction(SIGHUP,  &sa, nullptr);
@@ -953,7 +926,7 @@ int main(int argc, char** argv) {
     term.init();
 
     try {
-        Method method = Method::Zero; // domyslnie Zero Fill
+        Method method = Method::Zero;
         int focus = 0;
         std::string note;
 
@@ -987,7 +960,6 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
-            // Write -> ekran Info (nic jeszcze nie jest zapisywane)
             if (status != "AVAILABLE") {
                 note = "Cannot write: " + status;
                 continue;
@@ -1004,7 +976,7 @@ int main(int argc, char** argv) {
                 return 0;
             }
 
-            break; // potwierdzone jawnie przez y / Y
+            break;
         }
 
         term.raw();
